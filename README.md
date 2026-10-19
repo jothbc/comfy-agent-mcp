@@ -14,38 +14,68 @@ Local MCP server and CLI that drive [ComfyUI](https://github.com/comfyanonymous/
 
 - [Node.js](https://nodejs.org/) 18+
 - Python 3.10+ with `requests` (`py -m pip install requests`)
-- ComfyUI running locally at `http://127.0.0.1:8188`
-- Qwen Image 2.1 models loaded in ComfyUI (matching `workflow.json`)
+- [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (Desktop or portable) recent enough for **Qwen Image 2.1**, listening at `http://127.0.0.1:8188`
+- The three model files listed below, with **exactly those filenames**, in the ComfyUI model folders
+
+You do **not** need to open or reconfigure a workflow in the ComfyUI UI to use this MCP. The repo ships `workflow.json` with the model names already filled in. The MCP posts that graph to the ComfyUI API. If the files sit in the right folders under those names, ComfyUI loads them automatically.
+
+(The Desktop UI step of picking models in dropdowns is only needed when you *build* a workflow by hand. After that export, clones of this repo skip that step.)
+
+## ComfyUI models
+
+Download from [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) and place them as follows (standard ComfyUI layout; Desktop often uses a shared `models` folder next to the install):
+
+| File | Folder |
+|------|--------|
+| [`qwen_image_2.1_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_int8_convrot.safetensors) (~7.3 GB) | `models/diffusion_models/` |
+| [`qwen3vl_8b_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors) (~9.4 GB) | `models/text_encoders/` |
+| [`qwen_image_2.1_vae_bf16.safetensors`](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors) (~676 MB) | `models/vae/` |
+
+Those filenames must match `workflow.json`. If you rename a file, either rename it back or edit `workflow.json` to match.
+
+`ResolutionSelector`, `SaveImageAdvanced`, and `TextEncodeQwenImage21` come with recent ComfyUI builds — no extra custom-node pack is required for this workflow.
+
+### Quick check in the UI (optional)
+
+1. Start ComfyUI Desktop / ComfyUI.
+2. Open a Qwen Image 2.1 text-to-image template (or load any graph that uses those loaders).
+3. Confirm the three dropdowns list the files above. If a dropdown is empty, the file is missing or in the wrong folder — fix that before using the MCP.
+
+You still do not need to keep that graph open while the MCP runs.
 
 ## Setup
 
 ```bash
+git clone https://github.com/jothbc/comfy-agent-mcp.git
+cd comfy-agent-mcp
 npm install
 py -m pip install requests
 ```
 
-Start ComfyUI, then run the MCP server:
-
-```bash
-npm start
-```
+1. Install the models (section above).
+2. Start ComfyUI and wait until `http://127.0.0.1:8188` responds.
+3. Point Cursor (or another MCP client) at `server.mjs`, or run `npm start` for a manual stdio server.
 
 ### Cursor MCP config
-
-Point Cursor at `server.mjs` (adjust the path to your clone):
 
 ```json
 {
   "mcpServers": {
     "comfyui-local": {
       "command": "node",
-      "args": ["E:/path/to/comfy-agent/server.mjs"]
+      "args": ["E:/path/to/comfy-agent-mcp/server.mjs"]
     }
   }
 }
 ```
 
 On Windows the CLI is invoked with `py`. Ensure the Python launcher is on your `PATH`.
+
+### If generation fails
+
+- ComfyUI not running → connection error from the CLI.
+- Missing model / wrong filename → ComfyUI rejects the prompt (check the ComfyUI console).
+- Older ComfyUI without Qwen Image 2.1 nodes → unknown `class_type` errors; update ComfyUI.
 
 ## MCP tools
 
