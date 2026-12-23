@@ -69,7 +69,7 @@ py -m pip install requests
 }
 ```
 
-On Windows the CLI is invoked with `py`. Ensure the Python launcher is on your `PATH`.
+The MCP starts the CLI with `COMFY_PYTHON` when that variable is set. Otherwise it uses `py` on Windows and `python3` on Linux/macOS. Ensure the chosen binary is on your `PATH`.
 
 ### If generation fails
 
@@ -98,7 +98,7 @@ Size tips: icons ~256–512, UI ~1024, cinematic up to 2048.
 
 | Parameter | Description |
 |-----------|-------------|
-| `image_path` | Path to the source PNG/JPEG |
+| `image_path` | Path to the source PNG/JPEG (max 25 MB). On Windows, prefer a Windows path; `/mnt/c/...` is converted automatically. |
 | `prompt` | Edit instruction |
 | `count` | 1–4 variations |
 | `seed` | Optional decimal string |
@@ -110,7 +110,7 @@ Editing uses the source as a Qwen reference. Reusing a generation seed alone doe
 
 | Parameter | Description |
 |-----------|-------------|
-| `prompt_ids` | Ids returned by `generate_image` or `edit_image` |
+| `prompt_ids` | UUID ids returned by `generate_image` or `edit_image` |
 | `wait_seconds` | Max wait per call, 0–50 (default 45) |
 
 Each result reports `completed` (with image paths), `running`, `queued`, `error`, or `not_found`. When `done` is `false`, call it again with the same ids.

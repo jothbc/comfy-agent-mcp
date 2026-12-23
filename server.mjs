@@ -3,12 +3,22 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawn } from "node:child_process";
-import { dirname, join } from "node:path";
+import { stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PROJECT_DIR = dirname(fileURLToPath(import.meta.url));
 const PYTHON_CLI = join(PROJECT_DIR, "comfy_cli.py");
 const COMFY_URL = "http://127.0.0.1:8188";
+const MAX_EDIT_IMAGE_BYTES = 25 * 1024 * 1024;
+
+function resolvePythonBinary() {
+  if (process.env.COMFY_PYTHON) {
+    return process.env.COMFY_PYTHON;
+  }
+
+  return process.platform === "win32" ? "py" : "python3";
+}
 
 const server = new McpServer({
   name: "comfyui-local",
@@ -78,10 +88,10 @@ function toolErrorFromUnknown(error) {
     );
   }
 
-  if (/python launcher 'py' was not found/i.test(message)) {
+  if (/python binary '.+' was not found/i.test(message)) {
     return toolError(
-      "Python launcher 'py' was not found.",
-      "Install Python 3.10+ and make sure 'py' is on PATH, then try again.",
+      message.endsWith(".") ? message : `${message}.`,
+      "Set COMFY_PYTHON to the Python executable, or install Python 3.10+ and put that binary on PATH, then try again.",
     );
   }
 
@@ -121,9 +131,102 @@ function queueFailure(result) {
   );
 }
 
+function wslPathToWindows(imagePath) {
+  const normalized = imagePath.replaceAll("\\", "/");
+  const match = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(normalized);
+  if (!match) {
+    return null;
+  }
+
+  const rest = match[2] ? match[2].replaceAll("/", "\\") : "";
+  return `${match[1].toUpperCase()}:\\${rest}`;
+}
+
+function resolveProjectPath(imagePath) {
+  return isAbsolute(imagePath)
+    ? resolve(imagePath)
+    : resolve(PROJECT_DIR, imagePath);
+}
+
+async function inspectEditImagePath(imagePath) {
+  const wslWindowsPath =
+    process.platform === "win32" ? wslPathToWindows(imagePath) : null;
+  const candidates = [];
+
+  // Convert WSL paths before resolve(); on Windows, resolve("/mnt/c/...")
+  // would otherwise become "<drive>:\\mnt\\c\\...".
+  if (wslWindowsPath) {
+    candidates.push(resolve(wslWindowsPath));
+  }
+  candidates.push(resolveProjectPath(imagePath));
+
+  for (const candidate of candidates) {
+    try {
+      const info = await stat(candidate);
+      if (!info.isFile()) {
+        return {
+          error: toolError(
+            `image_path is not a file: ${candidate}.`,
+            "Pass a PNG or JPEG file path.",
+          ),
+        };
+      }
+
+      if (info.size > MAX_EDIT_IMAGE_BYTES) {
+        const sizeMb = (info.size / (1024 * 1024)).toFixed(1);
+        return {
+          error: toolError(
+            `image_path is too large (${sizeMb} MB): ${candidate}.`,
+            "Use a PNG or JPEG of at most 25 MB.",
+          ),
+        };
+      }
+
+      return { path: candidate };
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        continue;
+      }
+
+      if (error && (error.code === "EACCES" || error.code === "EPERM")) {
+        return {
+          error: toolError(
+            `Cannot read image_path: ${candidate}.`,
+            "Check file permissions and try again.",
+          ),
+        };
+      }
+
+      throw error;
+    }
+  }
+
+  if (wslWindowsPath) {
+    return {
+      error: toolError(
+        `Image not found: ${imagePath}.`,
+        `This server is running on Windows, so retry with the Windows path ${wslWindowsPath}.`,
+      ),
+    };
+  }
+
+  const missingPath = resolveProjectPath(imagePath);
+  const windowsHint = process.platform === "win32"
+    ? " Pass an absolute Windows path to an existing PNG or JPEG, for example C:\\photos\\input.png."
+    : " Pass an absolute path to an existing PNG or JPEG.";
+
+  return {
+    error: toolError(
+      `Image not found: ${missingPath}.`,
+      windowsHint.trim(),
+    ),
+  };
+}
+
 function runCli(args) {
   return new Promise((resolve, reject) => {
-    const child = spawn("py", [PYTHON_CLI, ...args, "--json"], {
+    const pythonBin = resolvePythonBinary();
+    const child = spawn(pythonBin, [PYTHON_CLI, ...args, "--json"], {
       cwd: PROJECT_DIR,
       shell: false,
       windowsHide: true,
@@ -147,9 +250,7 @@ function runCli(args) {
 
     child.on("error", (error) => {
       if (error && error.code === "ENOENT") {
-        reject(new Error(
-          "Python launcher 'py' was not found. Install Python 3.10+ and make sure 'py' is on PATH.",
-        ));
+        reject(new Error(`Python binary '${pythonBin}' was not found.`));
         return;
       }
       reject(error);
@@ -313,7 +414,11 @@ server.registerTool(
       "The returned seed is a decimal string; pass it back exactly to reproduce the same edit.",
     inputSchema: {
       image_path: z.string().min(1)
-        .describe("Absolute or project path to the PNG or JPEG to edit"),
+        .describe(
+          "Absolute or project path to the PNG or JPEG to edit (max 25 MB). " +
+          "On Windows use a Windows path such as C:\\photos\\input.png. " +
+          "WSL paths like /mnt/c/photos/input.png are converted automatically.",
+        ),
       prompt: z.string().min(1)
         .describe("Edit instruction describing what to change and what to keep"),
       count: z.number().int().min(1).max(4).default(1)
@@ -327,9 +432,20 @@ server.registerTool(
     },
   },
   async ({ image_path, prompt, count, seed, negative_prompt }) => {
+    let resolvedImage;
+    try {
+      const checked = await inspectEditImagePath(image_path);
+      if (checked.error) {
+        return checked.error;
+      }
+      resolvedImage = checked.path;
+    } catch (error) {
+      return toolErrorFromUnknown(error);
+    }
+
     const args = [
       "--prompt", prompt,
-      "--image", image_path,
+      "--image", resolvedImage,
       "--count", String(count),
     ];
 
@@ -360,8 +476,8 @@ server.registerTool(
       "If done is false, some jobs are still generating: call get_result again with the same prompt_ids " +
       "and keep calling until done is true. Slow machines can need several calls.",
     inputSchema: {
-      prompt_ids: z.array(z.string().min(1)).min(1).max(16)
-        .describe("prompt_ids returned by generate_image or edit_image"),
+      prompt_ids: z.array(z.string().uuid()).min(1).max(16)
+        .describe("UUID prompt_ids returned by generate_image or edit_image"),
       wait_seconds: z.number().min(0).max(MAX_WAIT_SECONDS).default(45)
         .describe(`Max seconds to wait before reporting pending jobs (0-${MAX_WAIT_SECONDS})`),
     },
