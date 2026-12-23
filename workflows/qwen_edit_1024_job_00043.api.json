@@ -1,0 +1,154 @@
+{
+  "13": {
+    "inputs": {
+      "aspect_ratio": "1:1 (Square)",
+      "megapixels": 1,
+      "multiple": 8
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "Seletor de Resolução"
+    }
+  },
+  "461": {
+    "inputs": {
+      "filename_prefix": "Qwen_image_2.1_edit",
+      "format": "png",
+      "format.bit_depth": "8-bit",
+      "format.input_color_space": "sRGB",
+      "images": [
+        "459:457",
+        0
+      ]
+    },
+    "class_type": "SaveImageAdvanced",
+    "_meta": {
+      "title": "Salvar Imagem (Avançado)"
+    }
+  },
+  "459:451": {
+    "inputs": {
+      "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Carregar Modelo de Difusão"
+    }
+  },
+  "459:452": {
+    "inputs": {
+      "prompt": "Professional photo restoration and enhancement ONLY, do NOT recreate or change the scene. Keep the exact same real people, same faces and identities, same poses, same facial expressions, same hands gestures, same clothes/costumes, same background, same composition and framing. Only improve: professional DSLR photo quality, clean balanced lighting, professional color grading and filter, sharp focus, remove the old amateur snapshot look, remove noise, grain and blur, vibrant true colors, high detail, photorealistic restoration. Keep the orange timestamp in the bottom-right corner exactly: '09.06.2012 20:23'.",
+      "negative_prompt": "different people, different faces, changed poses, changed clothes, new scene, recreated, illustration, cartoon, plastic skin, airbrushed, blurry, noisy, rotated, tilted",
+      "resolution": 0,
+      "clip": [
+        "459:453",
+        0
+      ],
+      "vae": [
+        "459:454",
+        0
+      ],
+      "images.image_1": [
+        "load_ref",
+        0
+      ]
+    },
+    "class_type": "TextEncodeQwenImage21",
+    "_meta": {
+      "title": "Text Encode Qwen Image 2.1"
+    }
+  },
+  "459:453": {
+    "inputs": {
+      "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Carregar CLIP"
+    }
+  },
+  "459:454": {
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Carregar VAE"
+    }
+  },
+  "459:456": {
+    "inputs": {
+      "width": [
+        "13",
+        0
+      ],
+      "height": [
+        "13",
+        1
+      ],
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "Imagem Latente Vazia"
+    }
+  },
+  "459:457": {
+    "inputs": {
+      "samples": [
+        "459:458",
+        0
+      ],
+      "vae": [
+        "459:454",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decodificar"
+    }
+  },
+  "459:458": {
+    "inputs": {
+      "seed": 2069607038363499599,
+      "steps": 25,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0,
+      "model": [
+        "459:451",
+        0
+      ],
+      "positive": [
+        "459:452",
+        0
+      ],
+      "negative": [
+        "459:452",
+        1
+      ],
+      "latent_image": [
+        "459:452",
+        2
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler"
+    }
+  },
+  "load_ref": {
+    "inputs": {
+      "image": "input_1024.png"
+    },
+    "class_type": "LoadImage",
+    "is_changed": [
+      "10277083d83890ff2def93d028f15cd2fd0509f9cfe20678ce17bd213db761cb"
+    ]
+  }
+}

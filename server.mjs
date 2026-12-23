@@ -8,11 +8,118 @@ import { fileURLToPath } from "node:url";
 
 const PROJECT_DIR = dirname(fileURLToPath(import.meta.url));
 const PYTHON_CLI = join(PROJECT_DIR, "comfy_cli.py");
+const COMFY_URL = "http://127.0.0.1:8188";
 
 const server = new McpServer({
   name: "comfyui-local",
   version: "1.0.0",
 });
+
+function toolError(problem, nextStep) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: `${problem} ${nextStep}` }],
+  };
+}
+
+function parseJsonOutput(text) {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function isUnreachableComfy(text) {
+  const value = String(text || "");
+  return (
+    value.includes("10061") ||
+    /connection refused/i.test(value) ||
+    /failed to establish/i.test(value) ||
+    /econnrefused/i.test(value) ||
+    /conectar ao comfyui/i.test(value) ||
+    /could not reach comfyui/i.test(value)
+  );
+}
+
+function resultErrorText(result) {
+  const parts = [];
+  if (typeof result?.error === "string" && result.error) {
+    parts.push(result.error);
+  }
+
+  for (const item of result?.results ?? []) {
+    if (typeof item?.error === "string" && item.error) {
+      parts.push(item.error);
+    }
+  }
+
+  return parts.join(" ");
+}
+
+function queuedPromptIds(result) {
+  return (result?.results ?? [])
+    .filter((item) => item?.success && item?.prompt_id)
+    .map((item) => item.prompt_id);
+}
+
+function toolErrorFromUnknown(error) {
+  const message = error instanceof Error ? error.message : String(error);
+
+  if (isUnreachableComfy(message)) {
+    return toolError(
+      `Could not reach ComfyUI at ${COMFY_URL}.`,
+      "Ask the user to start ComfyUI and try again.",
+    );
+  }
+
+  if (/python launcher 'py' was not found/i.test(message)) {
+    return toolError(
+      "Python launcher 'py' was not found.",
+      "Install Python 3.10+ and make sure 'py' is on PATH, then try again.",
+    );
+  }
+
+  if (/invalid or truncated JSON/i.test(message)) {
+    return toolError(
+      message.endsWith(".") ? message : `${message}.`,
+      "Check that comfy_cli.py runs with --json, then try again.",
+    );
+  }
+
+  return toolError(
+    message.endsWith(".") ? message : `${message}.`,
+    "Fix the reported problem and try again.",
+  );
+}
+
+function queueFailure(result) {
+  const errorText = resultErrorText(result);
+  const queuedIds = queuedPromptIds(result);
+  const queuedNote = queuedIds.length
+    ? ` Already queued prompt_ids: ${queuedIds.join(", ")}.`
+    : "";
+
+  if (isUnreachableComfy(errorText)) {
+    return toolError(
+      `Could not reach ComfyUI at ${COMFY_URL}.${queuedNote}`,
+      queuedIds.length
+        ? "Ask the user to start ComfyUI, then call get_result for those prompt_ids."
+        : "Ask the user to start ComfyUI and try again.",
+    );
+  }
+
+  const reason = errorText || "ComfyUI rejected the request.";
+  return toolError(
+    `Failed to queue the image job(s). ${reason}${queuedNote}`,
+    "Fix the reported problem and try again.",
+  );
+}
 
 function runCli(args) {
   return new Promise((resolve, reject) => {
@@ -21,6 +128,7 @@ function runCli(args) {
       shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, PYTHONUTF8: "1" },
     });
 
     let stdout = "";
@@ -37,25 +145,35 @@ function runCli(args) {
       stderr += data;
     });
 
-    child.on("error", reject);
+    child.on("error", (error) => {
+      if (error && error.code === "ENOENT") {
+        reject(new Error(
+          "Python launcher 'py' was not found. Install Python 3.10+ and make sure 'py' is on PATH.",
+        ));
+        return;
+      }
+      reject(error);
+    });
 
     child.on("close", (code) => {
+      const parsed = parseJsonOutput(stdout);
+
       if (code !== 0) {
-        let message = stderr || `CLI exited with code ${code}`;
-        try {
-          message = JSON.parse(stdout).error ?? message;
-        } catch {
-          // stdout is not JSON; keep stderr
-        }
+        const message =
+          resultErrorText(parsed) ||
+          stderr.trim() ||
+          `CLI exited with code ${code}`;
         reject(new Error(message));
         return;
       }
 
-      try {
-        resolve(JSON.parse(stdout));
-      } catch {
-        reject(new Error(`Invalid JSON from CLI: ${stdout}`));
+      if (!parsed) {
+        const snippet = stdout.trim().slice(0, 200) || stderr.trim() || "(empty output)";
+        reject(new Error(`CLI returned invalid or truncated JSON: ${snippet}`));
+        return;
       }
+
+      resolve(parsed);
     });
   });
 }
@@ -74,28 +192,32 @@ const QUEUED_NOTE =
   "to receive the image paths.";
 
 async function queueJobs(args) {
-  const result = await runCli([...args, "--no-wait"]);
+  try {
+    const result = await runCli([...args, "--no-wait"]);
 
-  if (!result.success) {
-    throw new Error(JSON.stringify(result));
+    if (!result.success) {
+      return queueFailure(result);
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              ...result,
+              prompt_ids: result.results.map((item) => item.prompt_id),
+              note: QUEUED_NOTE,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  } catch (error) {
+    return toolErrorFromUnknown(error);
   }
-
-  return {
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify(
-          {
-            ...result,
-            prompt_ids: result.results.map((item) => item.prompt_id),
-            note: QUEUED_NOTE,
-          },
-          null,
-          2,
-        ),
-      },
-    ],
-  };
 }
 
 server.registerTool(
@@ -145,7 +267,10 @@ server.registerTool(
     const hasHeight = height !== undefined && height !== null;
 
     if (hasWidth !== hasHeight) {
-      throw new Error("width and height must both be provided together");
+      return toolError(
+        "width and height must be provided together.",
+        "Provide both width and height, or omit both and use aspect_ratio plus megapixels.",
+      );
     }
 
     const args = [
@@ -166,7 +291,11 @@ server.registerTool(
       args.push("--seed", seed);
     }
 
-    return queueJobs(args);
+    try {
+      return await queueJobs(args);
+    } catch (error) {
+      return toolErrorFromUnknown(error);
+    }
   }
 );
 
@@ -212,7 +341,11 @@ server.registerTool(
       args.push("--negative", negative_prompt);
     }
 
-    return queueJobs(args);
+    try {
+      return await queueJobs(args);
+    } catch (error) {
+      return toolErrorFromUnknown(error);
+    }
   }
 );
 
@@ -234,25 +367,29 @@ server.registerTool(
     },
   },
   async ({ prompt_ids, wait_seconds }) => {
-    const result = await runCli([
-      "--result", ...prompt_ids,
-      "--wait-seconds", String(wait_seconds),
-    ]);
+    try {
+      const result = await runCli([
+        "--result", ...prompt_ids,
+        "--wait-seconds", String(wait_seconds),
+      ]);
 
-    if (!result.done) {
-      result.note =
-        "Some jobs are still generating. Call get_result again with the same prompt_ids.";
+      if (!result.done) {
+        result.note =
+          "Some jobs are still generating. Call get_result again with the same prompt_ids.";
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+        isError: !result.success,
+      };
+    } catch (error) {
+      return toolErrorFromUnknown(error);
     }
-
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(result, null, 2),
-        },
-      ],
-      isError: !result.success,
-    };
   }
 );
 
