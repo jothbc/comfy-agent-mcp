@@ -11,6 +11,10 @@ const PROJECT_DIR = dirname(fileURLToPath(import.meta.url));
 const PYTHON_CLI = join(PROJECT_DIR, "comfy_cli.py");
 const COMFY_URL = "http://127.0.0.1:8188";
 const MAX_EDIT_IMAGE_BYTES = 25 * 1024 * 1024;
+// Stay below the 60s default MCP client request timeout.
+const CLI_TIMEOUT_MS = 55_000;
+const KILL_GRACE_MS = 3_000;
+const activeCliProcesses = new Set();
 
 function resolvePythonBinary() {
   if (process.env.COMFY_PYTHON) {
@@ -31,6 +35,80 @@ function toolError(problem, nextStep) {
     content: [{ type: "text", text: `${problem} ${nextStep}` }],
   };
 }
+
+function toolSuccess(payload) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+function killCliProcess(child, force = false) {
+  if (!child || child.exitCode !== null) {
+    return;
+  }
+
+  // On Windows, `py` is a launcher; kill the whole process tree.
+  if (process.platform === "win32" && child.pid) {
+    try {
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        // Process already exited.
+      }
+    }
+    return;
+  }
+
+  try {
+    if (force) {
+      child.kill("SIGKILL");
+      return;
+    }
+
+    child.kill();
+  } catch {
+    // Process already exited.
+  }
+
+  if (!force) {
+    const timer = setTimeout(() => {
+      try {
+        if (child.exitCode === null) {
+          child.kill("SIGKILL");
+        }
+      } catch {
+        // Process already exited.
+      }
+    }, KILL_GRACE_MS);
+    timer.unref();
+  }
+}
+
+function killAllCliProcesses(force = false) {
+  for (const child of [...activeCliProcesses]) {
+    killCliProcess(child, force);
+  }
+}
+
+process.on("SIGINT", () => {
+  killAllCliProcesses();
+  process.exit(0);
+});
+
+process.on("SIGTERM", () => {
+  killAllCliProcesses();
+  process.exit(0);
+});
+
+process.on("exit", () => {
+  killAllCliProcesses(true);
+});
 
 function parseJsonOutput(text) {
   const trimmed = text.trim();
@@ -99,6 +177,13 @@ function toolErrorFromUnknown(error) {
     return toolError(
       message.endsWith(".") ? message : `${message}.`,
       "Check that comfy_cli.py runs with --json, then try again.",
+    );
+  }
+
+  if (/timed out/i.test(message)) {
+    return toolError(
+      message.endsWith(".") ? message : `${message}.`,
+      "Retry the call. If it keeps timing out, check whether ComfyUI is stuck.",
     );
   }
 
@@ -223,7 +308,7 @@ async function inspectEditImagePath(imagePath) {
   };
 }
 
-function runCli(args) {
+function runCli(args, timeoutMs = CLI_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const pythonBin = resolvePythonBinary();
     const child = spawn(pythonBin, [PYTHON_CLI, ...args, "--json"], {
@@ -234,8 +319,30 @@ function runCli(args) {
       env: { ...process.env, PYTHONUTF8: "1" },
     });
 
+    activeCliProcesses.add(child);
+
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    let timeout;
+
+    const finish = (callback, value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timeout);
+      activeCliProcesses.delete(child);
+      callback(value);
+    };
+
+    timeout = setTimeout(() => {
+      killCliProcess(child);
+      finish(
+        reject,
+        new Error(`ComfyUI CLI timed out after ${Math.round(timeoutMs / 1000)} seconds.`),
+      );
+    }, timeoutMs);
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
@@ -250,10 +357,10 @@ function runCli(args) {
 
     child.on("error", (error) => {
       if (error && error.code === "ENOENT") {
-        reject(new Error(`Python binary '${pythonBin}' was not found.`));
+        finish(reject, new Error(`Python binary '${pythonBin}' was not found.`));
         return;
       }
-      reject(error);
+      finish(reject, error);
     });
 
     child.on("close", (code) => {
@@ -264,17 +371,17 @@ function runCli(args) {
           resultErrorText(parsed) ||
           stderr.trim() ||
           `CLI exited with code ${code}`;
-        reject(new Error(message));
+        finish(reject, new Error(message));
         return;
       }
 
       if (!parsed) {
         const snippet = stdout.trim().slice(0, 200) || stderr.trim() || "(empty output)";
-        reject(new Error(`CLI returned invalid or truncated JSON: ${snippet}`));
+        finish(reject, new Error(`CLI returned invalid or truncated JSON: ${snippet}`));
         return;
       }
 
-      resolve(parsed);
+      finish(resolve, parsed);
     });
   });
 }
@@ -292,6 +399,42 @@ const QUEUED_NOTE =
   "Jobs are queued, not finished. Call get_result with these prompt_ids " +
   "to receive the image paths.";
 
+const queuedJobResultSchema = z.object({
+  success: z.boolean(),
+  seed: z.string().optional(),
+  prompt_id: z.string().uuid().optional(),
+  status: z.string().optional(),
+  images: z.array(z.string()).optional(),
+  error: z.string().optional(),
+});
+
+const queueOutputSchema = {
+  success: z.boolean(),
+  count: z.number().int(),
+  results: z.array(queuedJobResultSchema),
+  prompt_ids: z.array(z.string().uuid()),
+  note: z.string(),
+};
+
+const getResultOutputSchema = {
+  success: z.boolean(),
+  done: z.boolean(),
+  results: z.array(z.object({
+    prompt_id: z.string().uuid(),
+    status: z.enum(["completed", "running", "queued", "error", "not_found"]),
+    images: z.array(z.string()).optional(),
+    error: z.string().optional(),
+  })),
+  note: z.string().optional(),
+};
+
+const writeToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
 async function queueJobs(args) {
   try {
     const result = await runCli([...args, "--no-wait"]);
@@ -300,22 +443,11 @@ async function queueJobs(args) {
       return queueFailure(result);
     }
 
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            {
-              ...result,
-              prompt_ids: result.results.map((item) => item.prompt_id),
-              note: QUEUED_NOTE,
-            },
-            null,
-            2,
-          ),
-        },
-      ],
-    };
+    return toolSuccess({
+      ...result,
+      prompt_ids: result.results.map((item) => item.prompt_id),
+      note: QUEUED_NOTE,
+    });
   } catch (error) {
     return toolErrorFromUnknown(error);
   }
@@ -362,6 +494,8 @@ server.registerTool(
           "to reproduce that generation. When count is greater than 1, later images use seed+1, seed+2, and so on."
         ),
     },
+    outputSchema: queueOutputSchema,
+    annotations: writeToolAnnotations,
   },
   async ({ prompt, count, aspect_ratio, megapixels, width, height, seed }) => {
     const hasWidth = width !== undefined && width !== null;
@@ -430,6 +564,8 @@ server.registerTool(
       negative_prompt: z.string().optional()
         .describe("Optional things to avoid, such as text, letters, or watermarks"),
     },
+    outputSchema: queueOutputSchema,
+    annotations: writeToolAnnotations,
   },
   async ({ image_path, prompt, count, seed, negative_prompt }) => {
     let resolvedImage;
@@ -481,6 +617,13 @@ server.registerTool(
       wait_seconds: z.number().min(0).max(MAX_WAIT_SECONDS).default(45)
         .describe(`Max seconds to wait before reporting pending jobs (0-${MAX_WAIT_SECONDS})`),
     },
+    outputSchema: getResultOutputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   async ({ prompt_ids, wait_seconds }) => {
     try {
@@ -494,15 +637,19 @@ server.registerTool(
           "Some jobs are still generating. Call get_result again with the same prompt_ids.";
       }
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
-        isError: !result.success,
-      };
+      if (!result.success) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(result),
+            },
+          ],
+        };
+      }
+
+      return toolSuccess(result);
     } catch (error) {
       return toolErrorFromUnknown(error);
     }
